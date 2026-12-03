@@ -1,0 +1,84 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf 'trust-bench-resume: %s\n' "$*" >&2
+    exit 1
+}
+
+physical_dir() (
+    CDPATH= cd -P -- "$1" || exit 1
+    [ "$PWD" = "$(printf '%s' "$PWD" | LC_ALL=C tr -d '[:cntrl:]')" ] || exit 1
+    printf '%s\n' "$PWD"
+)
+
+
+[ "$#" -le 1 ] || fail 'Usage: trust-bench-resume [directory]'
+bench=$(physical_dir "${1:-.}") || fail 'Cannot resolve the bench search directory'
+while [ "$bench" != / ] && [ ! -f "$bench/Procfile" ]; do
+    bench=${bench%/*}
+    bench=${bench:-/}
+done
+[ "$bench" != / ] || fail 'No Procfile found in the directory or its parents'
+
+case $0 in
+    */*) script_dir=${0%/*}; script_dir=${script_dir:-/} ;;
+    *) script_dir=. ;;
+esac
+launcher_dir=$(physical_dir "$script_dir") || fail 'Cannot resolve the launcher directory'
+launcher=$launcher_dir/rex-bench
+[ -f "$launcher" ] && [ -x "$launcher" ] || fail "Launcher is missing or not executable: $launcher"
+
+config=${REX_CONFIG:-${XDG_CONFIG_HOME:-${HOME:?HOME is not set}/.config}/rex/init.lua}
+case $config in /*) ;; *) config=$PWD/$config ;; esac
+if [ -e "$config" ] || [ -L "$config" ]; then
+    [ -f "$config" ] || fail "Not a regular config file: $config"
+fi
+
+sum=$(printf '%s' "$bench" | cksum)
+key=resume.trust.frappe_bench_${sum%% *}_${sum##* }
+rules=$(python3 "$launcher_dir/rex_bench.py" "$key" "$launcher" "$bench")
+missing=
+names=
+while IFS= read -r rule; do
+    rule_key=${rule#*\"}
+    rule_key=${rule_key%%\"*}
+    names="$names ${rule_key#resume.trust.}"
+    if [ -f "$config" ] && grep -Fxq "$rule" "$config"; then
+        continue
+    fi
+    if [ -f "$config" ] && grep -Fq "\"$rule_key\"" "$config"; then
+        fail "A different rule named $rule_key already exists in $config"
+    fi
+    missing="$missing$rule
+"
+done <<EOF
+$rules
+EOF
+
+if [ -z "$missing" ]; then
+    printf 'Already configured: %s\n' "$bench"
+else
+    command -v rex >/dev/null 2>&1 || fail 'Put the rex CLI on PATH to validate the config'
+    umask 077
+    config_dir=${config%/*}
+    mkdir -p "${config_dir:-/}"
+    candidate=$(mktemp "${config_dir:-/}/.bench-resume.XXXXXX")
+    trap 'rm -f "$candidate"' EXIT
+    if [ -f "$config" ]; then
+        cat "$config" > "$candidate"
+    fi
+    printf '\n%s' "$missing" >> "$candidate"
+    if ! check=$(rex config check "$candidate" 2>&1); then
+        printf '%s\n' "$check" >&2
+        fail "Config check failed; $config was not changed"
+    fi
+    for name in $names; do
+        printf '%s\n' "$check" | grep -q "^  $name (" ||
+            fail "Rex did not load $name. $config was not changed"
+    done
+    printf '\n%s' "$missing" >> "$config"
+    printf 'Added trust for %s to %s\n' "$bench" "$config"
+fi
+
+printf 'Run rex config reload, then use this launcher from %s:\n%s\n' "$bench" "$launcher"
